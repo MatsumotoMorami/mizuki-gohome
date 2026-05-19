@@ -1,0 +1,17 @@
+services:
+  mizuki-gohome:
+    build:
+      context: .
+    container_name: mizuki-gohome
+    restart: unless-stopped
+    environment:
+      HOST: 0.0.0.0
+      PORT: "33399"
+      HAVE: ${HAVE:?set HAVE in .env or environment}
+    ports:
+      - "33399:33399"
+
+networks:
+  default:
+    name: iidx-net
+    external: true

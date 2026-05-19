@@ -1,0 +1,105 @@
+name: Build and Deploy
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: mizuki-gohome-deploy
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build
+        run: cargo build --locked
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts
+
+      - name: Package source
+        run: |
+          tar \
+            --exclude='.git' \
+            --exclude='target' \
+            --exclude='.env' \
+            -czf /tmp/mizuki-gohome.tar.gz .
+
+      - name: Upload package
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          scp -P "$SSH_PORT" -i ~/.ssh/deploy_key \
+            /tmp/mizuki-gohome.tar.gz \
+            "$SSH_USER@$SSH_HOST:/tmp/mizuki-gohome.tar.gz"
+
+      - name: Upload HAVE secret
+        env:
+          HAVE: ${{ secrets.HAVE }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          printf '%s' "$HAVE" | base64 -w 0 > /tmp/mizuki-gohome.have.b64
+          scp -P "$SSH_PORT" -i ~/.ssh/deploy_key \
+            /tmp/mizuki-gohome.have.b64 \
+            "$SSH_USER@$SSH_HOST:/tmp/mizuki-gohome.have.b64"
+
+      - name: Deploy with Docker Compose
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          ssh -p "$SSH_PORT" -i ~/.ssh/deploy_key "$SSH_USER@$SSH_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+
+          DEPLOY_DIR="$HOME/mizuki-gohome"
+          mkdir -p "$DEPLOY_DIR"
+          tar -xzf /tmp/mizuki-gohome.tar.gz -C "$DEPLOY_DIR"
+          cd "$DEPLOY_DIR"
+
+          HAVE_VALUE="$(base64 -d /tmp/mizuki-gohome.have.b64)"
+          ESCAPED_HAVE="${HAVE_VALUE//\\/\\\\}"
+          ESCAPED_HAVE="${ESCAPED_HAVE//\"/\\\"}"
+          printf 'HAVE="%s"\n' "$ESCAPED_HAVE" > .env
+
+          docker network inspect iidx-net >/dev/null 2>&1 || docker network create iidx-net
+
+          if docker compose version >/dev/null 2>&1; then
+            docker compose up -d --build
+          else
+            docker-compose up -d --build
+          fi
+
+          docker image prune -f
+          REMOTE
